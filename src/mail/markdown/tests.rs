@@ -495,3 +495,44 @@ fn pinned_plain_text_trims_no_break_spaces() {
         "x\n\ny"
     );
 }
+
+#[test]
+fn inline_elements_keep_the_spaces_around_them() {
+    let src = "**Note:** This *do* want `code` and [a link](https://example.com) here";
+    let md = from_html(&to_html(src));
+    assert_eq!(md, src);
+    // Without the space the closing marker is not one, and the bold is lost.
+    has(&to_html(&md), "<strong>Note:</strong> This");
+}
+
+#[test]
+fn a_code_span_keeps_an_embedded_backtick() {
+    let src = "wrap it in (`` ` ``) here";
+    let md = from_html(&to_html(src));
+    assert_eq!(md, src);
+    assert!(to_html(&md).contains(">`</code>"), "{}", to_html(&md));
+}
+
+#[test]
+fn a_tight_nested_list_reads_back_tight() {
+    let src = "- one\n  - inner\n- two";
+    assert_eq!(from_html(&to_html(src)), src);
+}
+
+#[test]
+fn a_footnote_round_trips() {
+    let src = "Here[^1].\n\n[^1]: The note.";
+    assert_eq!(from_html(&to_html(src)), src);
+}
+
+#[test]
+fn a_gfm_alert_round_trips() {
+    let src = "> [!NOTE]\n> read this";
+    assert_eq!(from_html(&to_html(src)), src);
+}
+
+#[test]
+fn a_table_without_alignment_does_not_gain_one() {
+    let src = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    assert_eq!(from_html(&to_html(src)), src);
+}

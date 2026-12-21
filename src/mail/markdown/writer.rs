@@ -64,10 +64,21 @@ fn blocks(nodes: &[Node]) -> String {
 }
 
 fn blocks_ref(nodes: &[&Node]) -> String {
+    blocks_join(nodes, "\n\n")
+}
+
+/// Like [`blocks_ref`] for a tight list item: the inline run and the blocks
+/// after it (a nested list, a quote) are separated by one newline rather than
+/// a blank line, so the list reads back tight instead of loose.
+fn tight_ref(nodes: &[&Node]) -> String {
+    blocks_join(nodes, "\n")
+}
+
+fn blocks_join(nodes: &[&Node], sep: &str) -> String {
     let mut out = String::new();
     let mut pending: Vec<&Node> = Vec::new();
 
-    fn flush(pending: &mut Vec<&Node>, out: &mut String) {
+    fn flush(pending: &mut Vec<&Node>, out: &mut String, sep: &str) {
         if pending.is_empty() {
             return;
         }
@@ -75,30 +86,30 @@ fn blocks_ref(nodes: &[&Node]) -> String {
         pending.clear();
         let text = text.trim_matches(|c: char| c == ' ' || c == '\n');
         if !text.is_empty() {
-            push_block(out, text);
+            push_block(out, text, sep);
         }
     }
 
     for node in nodes {
         match node {
             Node::Elem(e) if is_block(&e.name) || e.name == "table" => {
-                flush(&mut pending, &mut out);
+                flush(&mut pending, &mut out, sep);
                 let rendered = block(e);
                 if !rendered.trim().is_empty() {
-                    push_block(&mut out, &rendered);
+                    push_block(&mut out, &rendered, sep);
                 }
             }
             other => pending.push(other),
         }
     }
-    flush(&mut pending, &mut out);
+    flush(&mut pending, &mut out, sep);
     out
 }
 
-/// Append one block, separated from the last by a blank line.
-fn push_block(out: &mut String, text: &str) {
+/// Append one block, separated from the last by `sep`.
+fn push_block(out: &mut String, text: &str, sep: &str) {
     if !out.is_empty() {
-        out.push_str("\n\n");
+        out.push_str(sep);
     }
     out.push_str(text.trim_end_matches('\n'));
 }
@@ -139,7 +150,8 @@ fn block(e: &Elem) -> String {
         // The composer's Indent is a blockquote too, with no border (#358):
         // an indent, which plain text and Markdown leave as the paragraphs.
         "blockquote" if is_indent(e) => blocks(&e.children),
-        "blockquote" => prefix_lines(&blocks(&e.children), "> "),
+        "blockquote" => alert_quote(e),
+        "div" if class_has(e, "footnote-definition") => footnote_definition(e),
         "ul" | "ol" => list(e),
         "li" => blocks(&e.children),
         "dl" => definition_list(e),
@@ -148,6 +160,59 @@ fn block(e: &Elem) -> String {
         "table" => table(e),
         _ => blocks(&e.children),
     }
+}
+
+/// Whether an element carries `class` among its classes.
+fn class_has(e: &Elem, class: &str) -> bool {
+    e.attr("class")
+        .is_some_and(|c| c.split_whitespace().any(|t| t == class))
+}
+
+/// A blockquote, with the marker line `[!NOTE]` back in front when
+/// pulldown-cmark's GFM alerts gave it a `markdown-alert-*` class.
+fn alert_quote(e: &Elem) -> String {
+    let body = blocks(&e.children);
+    let body = match alert_kind(e) {
+        Some(kind) => format!("[!{kind}]\n{body}"),
+        None => body,
+    };
+    prefix_lines(&body, "> ")
+}
+
+fn alert_kind(e: &Elem) -> Option<&'static str> {
+    [
+        ("note", "NOTE"),
+        ("tip", "TIP"),
+        ("important", "IMPORTANT"),
+        ("warning", "WARNING"),
+        ("caution", "CAUTION"),
+    ]
+    .into_iter()
+    .find(|(name, _)| class_has(e, &format!("markdown-alert-{name}")))
+    .map(|(_, kind)| kind)
+}
+
+/// A footnote definition goes back as `[^label]: text`, continuation lines
+/// indented under the marker.
+fn footnote_definition(e: &Elem) -> String {
+    let label = e.attr("id").unwrap_or("1");
+    let body_nodes: Vec<&Node> = e
+        .children
+        .iter()
+        .filter(|n| !matches!(n, Node::Elem(x) if class_has(x, "footnote-definition-label")))
+        .collect();
+    let body = blocks_ref(&body_nodes);
+    let mut lines = body.lines();
+    let first = lines.next().unwrap_or("");
+    let mut out = format!("[^{label}]: {first}");
+    for line in lines {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str("    ");
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// `-` or `1.` items, with continuation lines indented under their marker.
@@ -170,7 +235,15 @@ fn list(e: &Elem) -> String {
         // A task list keeps its box: the checkbox is an <input> the writer
         // put there, and `- [x]` is how it goes back to Markdown.
         let (box_mark, body) = task_marker(li);
-        let text = blocks_ref(&body);
+        let tight = !li
+            .children
+            .iter()
+            .any(|n| matches!(n, Node::Elem(x) if x.name == "p"));
+        let text = if tight {
+            tight_ref(&body)
+        } else {
+            blocks_ref(&body)
+        };
         let indent = " ".repeat(marker.chars().count());
         let mut lines = text.lines();
         let first = lines.next().unwrap_or("");
@@ -234,13 +307,31 @@ fn definition_list(e: &Elem) -> String {
 /// is what [`to_html`] wrote there in the first place.
 fn table(e: &Elem) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut aligns: Vec<&'static str> = Vec::new();
+    let mut row_aligns: Vec<Vec<&'static str>> = Vec::new();
+    let mut row_is_data: Vec<bool> = Vec::new();
     let mut header = 0usize;
-    collect_rows(&e.children, &mut rows, &mut aligns, &mut header);
+    collect_rows(
+        &e.children,
+        &mut rows,
+        &mut row_aligns,
+        &mut row_is_data,
+        &mut header,
+    );
     if rows.is_empty() {
         return String::new();
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    // The inline CSS gives every header cell `text-align: left`, so a left
+    // alignment read off one says nothing about what the source asked for.
+    // The body cells carry the alignment only when it was written out, so
+    // they decide; the header is the fallback for a table with no body rows.
+    let mut aligns: Vec<&'static str> = row_aligns
+        .iter()
+        .zip(&row_is_data)
+        .find(|(_, is_data)| **is_data)
+        .map(|(a, _)| a.clone())
+        .or_else(|| row_aligns.first().cloned())
+        .unwrap_or_default();
     aligns.resize(cols, "");
     let mut out = String::new();
     for (i, row) in rows.iter().enumerate() {
@@ -277,7 +368,8 @@ fn table(e: &Elem) -> String {
 fn collect_rows(
     nodes: &[Node],
     rows: &mut Vec<Vec<String>>,
-    aligns: &mut Vec<&'static str>,
+    row_aligns: &mut Vec<Vec<&'static str>>,
+    row_is_data: &mut Vec<bool>,
     header: &mut usize,
 ) {
     for node in nodes {
@@ -287,18 +379,21 @@ fn collect_rows(
                 if e.name == "thead" {
                     *header = 1;
                 }
-                collect_rows(&e.children, rows, aligns, header)
+                collect_rows(&e.children, rows, row_aligns, row_is_data, header)
             }
             "tr" => {
                 let mut row = Vec::new();
+                let mut aligns = Vec::new();
+                let mut is_data = false;
                 for cell in &e.children {
                     let Node::Elem(c) = cell else { continue };
                     if c.name != "td" && c.name != "th" {
                         continue;
                     }
-                    if rows.is_empty() {
-                        aligns.push(alignment(c));
+                    if c.name == "td" {
+                        is_data = true;
                     }
+                    aligns.push(alignment(c));
                     // A newline inside a cell would end the table row.
                     row.push(
                         inlines(c.children.iter())
@@ -308,8 +403,10 @@ fn collect_rows(
                     );
                 }
                 rows.push(row);
+                row_aligns.push(aligns);
+                row_is_data.push(is_data);
             }
-            _ => collect_rows(&e.children, rows, aligns, header),
+            _ => collect_rows(&e.children, rows, row_aligns, row_is_data, header),
         }
     }
 }
@@ -368,6 +465,22 @@ fn raw_text(nodes: &[Node]) -> String {
     out
 }
 
+/// The length of the longest run of backticks in `text`, the fence a code
+/// span needs so none of its content closes it.
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
+}
+
 fn prefix_lines(text: &str, prefix: &str) -> String {
     text.lines()
         .map(|l| {
@@ -381,51 +494,51 @@ fn prefix_lines(text: &str, prefix: &str) -> String {
         .join("\n")
 }
 
-/// Render an inline run.
+/// Render an inline run. Whitespace is collapsed across the run, not per text
+/// node: a node that starts after an inline element keeps the single space
+/// that separates them, and a node that ends before one keeps its trailing
+/// space for [`wrap`] to put outside the marker.
 fn inlines<'a>(nodes: impl Iterator<Item = &'a Node>) -> String {
     let mut out = String::new();
+    let mut space = false;
     for node in nodes {
         match node {
-            Node::Text(t) => out.push_str(&escape_md(&collapse(t))),
-            Node::Elem(e) => out.push_str(&inline(e)),
+            Node::Text(t) => {
+                for c in t.chars() {
+                    if c.is_whitespace() && c != '\u{a0}' {
+                        space = true;
+                        continue;
+                    }
+                    push_space(&mut out, &mut space);
+                    push_escaped(&mut out, c);
+                }
+            }
+            Node::Elem(e) => {
+                push_space(&mut out, &mut space);
+                out.push_str(&inline(e));
+            }
         }
     }
+    push_space(&mut out, &mut space);
     out
 }
 
-/// Collapse HTML whitespace the way a renderer would.
-fn collapse(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for c in text.chars() {
-        if c.is_whitespace() && c != '\u{a0}' {
-            space = true;
-            continue;
-        }
-        if space && !out.is_empty() {
-            out.push(' ');
-        }
-        space = false;
-        out.push(c);
-    }
-    if space && !out.is_empty() {
+/// Write the one space pending whitespace stands for, if anything precedes it.
+fn push_space(out: &mut String, space: &mut bool) {
+    if *space && !out.is_empty() && !out.ends_with(' ') {
         out.push(' ');
     }
-    out
+    *space = false;
 }
 
-/// Backslash the characters that would otherwise be read as markup. `_` is
+/// Backslash the character if it would otherwise be read as markup. `_` is
 /// left alone deliberately: it is far more often part of a name than an
 /// emphasis mark, and CommonMark ignores it inside a word anyway.
-fn escape_md(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\\' | '*' | '`' | '[' | ']' | '<') {
-            out.push('\\');
-        }
-        out.push(c);
+fn push_escaped(out: &mut String, c: char) {
+    if matches!(c, '\\' | '*' | '`' | '[' | ']' | '<') {
+        out.push('\\');
     }
-    out
+    out.push(c);
 }
 
 fn inline(e: &Elem) -> String {
@@ -436,12 +549,40 @@ fn inline(e: &Elem) -> String {
         "em" | "i" => wrap(&inner(), "*"),
         "del" | "s" | "strike" => wrap(&inner(), "~~"),
         "mark" => wrap(&inner(), "=="),
+        "sup" if class_has(e, "footnote-reference") => {
+            let label = raw_text(&e.children).trim().to_string();
+            let label = if label.is_empty() {
+                e.children
+                    .iter()
+                    .find_map(|n| match n {
+                        Node::Elem(a) if a.name == "a" => a
+                            .attr("href")
+                            .map(|h| h.trim_start_matches('#').to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            } else {
+                label
+            };
+            format!("[^{label}]")
+        }
         "sup" => wrap(&inner(), "^"),
         "sub" => wrap(&inner(), "~"),
         "code" => {
-            let text = raw_text(&e.children);
-            let fence = if text.contains('`') { "``" } else { "`" };
-            format!("{fence}{text}{fence}")
+            let text = raw_text(&e.children).replace(['\r', '\n'], " ");
+            let fence = "`".repeat(longest_backtick_run(&text) + 1);
+            // One space inside the fence on both sides keeps a backtick or a
+            // space at either end of the content from being read as part of
+            // the fence or stripped as padding.
+            let pad = if text.starts_with('`')
+                || text.ends_with('`')
+                || (text.starts_with(' ') && text.ends_with(' ') && !text.chars().all(|c| c == ' '))
+            {
+                " "
+            } else {
+                ""
+            };
+            format!("{fence}{pad}{text}{pad}{fence}")
         }
         "kbd" => format!("<kbd>{}</kbd>", raw_text(&e.children)),
         "img" => {
